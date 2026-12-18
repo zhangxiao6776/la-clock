@@ -1,0 +1,1190 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Los Angeles</title>
+<meta name="claude:search" content="A full-screen pixel-art clock and New Year countdown in pure black and white, made for e-ink screens. It shows an animated Los Angeles skyline, beach, pier and palms that follow the real daylight, counts down through December, plays fireworks at midnight on New Year, and is a clock the rest of the year. Like a screensaver or desk clock.">
+<style>
+html, body { margin: 0; padding: 0; background: #fff; color: #000; overflow: hidden; height: 100%; }
+canvas { display: block; position: absolute; left: 0; top: 0; }
+#fb { display: none; font: bold 28px/1.4 monospace; text-align: center; padding: 20% 6% 0 6%; }
+#fb small { display: block; font-size: 14px; font-weight: normal; margin-top: 2em; }
+</style>
+</head>
+<body>
+<canvas id="c" width="16" height="16"></canvas>
+<div id="fb"></div>
+<script>
+/*
+ * face.js - New Year countdown face for a black-and-white e-ink screen.
+ *
+ * Draws a 1-bit, ordered-dither picture of Los Angeles (downtown skyline, the
+ * Hollywood Hills, Malibu beach and pier) with a countdown to New Year, and a
+ * fireworks show from midnight. Everything is drawn in code; no image files.
+ *
+ * Written in plain ES5 with no dependencies so the same file runs in an old
+ * Kindle browser and in Node. It draws at a low "game" resolution (about 268
+ * pixels on the short side); the caller scales each pixel up by a whole number.
+ *
+ *   KFace.layoutFor(W, H)            -> { k, LW, LH }  pixel scale and game size
+ *   KFace.render(LW, LH, tMs, opts)  -> array of LW*LH values, 0 = ink, 1 = paper
+ *   KFace.nextDelay(tMs, opts)       -> ms until the picture next changes
+ *   KFace.parseTime(str)             -> ms for an ISO-like time (no zone = Los Angeles)
+ *
+ * opts: secs (count seconds in the last minute, default true)
+ *       fwStep (ms per fireworks frame, default 3000)
+ *       gran ('minute' default, or 'hour' for hourly pictures)
+ */
+var KFace = (function () {
+  'use strict';
+
+  var VERSION = '1.0';
+  var NOM = 268;                    // nominal game width on the short side
+  var HUD_H = 13;                   // status strip height
+  var FW_SHOW_MS = 30 * 60000;      // fireworks run for 30 minutes from midnight
+  var FW_LIFE = 5;                  // steps a burst stays on screen
+  var LAT = 34.05, LON = -118.25;   // Los Angeles
+
+  // ---------------------------------------------------------------- helpers
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function smooth(t) { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); }
+  function rnd(v) { return Math.floor(v + 0.5); }
+  function mkArr(n, v) {
+    var a, i;
+    if (typeof Uint8Array !== 'undefined') {
+      a = new Uint8Array(n);
+      if (v) { for (i = 0; i < n; i++) { a[i] = v; } }
+    } else {
+      a = new Array(n);
+      for (i = 0; i < n; i++) { a[i] = v || 0; }
+    }
+    return a;
+  }
+  function mul32(a, b) {
+    var ah = (a >>> 16) & 0xffff, al = a & 0xffff;
+    var bh = (b >>> 16) & 0xffff, bl = b & 0xffff;
+    return ((al * bl) + (((ah * bl + al * bh) << 16) >>> 0)) | 0;
+  }
+  function hashi(a, b, c) {
+    var h = (a | 0) ^ mul32((b | 0) + 0x9e3779b9, 0x27d4eb2d) ^ mul32((c | 0) + 0x7f4a7c15, 0x165667b1);
+    h ^= h >>> 15; h = mul32(h, 0x2c1b3c6d);
+    h ^= h >>> 12; h = mul32(h, 0x297a2d39);
+    h ^= h >>> 15;
+    return h >>> 0;
+  }
+  function hashf(a, b, c) { return hashi(a, b, c) / 4294967296; }
+  function vnoise(x, seed) {
+    var i = Math.floor(x), f = x - i;
+    var a = hashf(i, seed, 7), b = hashf(i + 1, seed, 7);
+    return a + (b - a) * f * f * (3 - 2 * f);
+  }
+  function fbm(x, seed) {
+    return vnoise(x, seed) * 0.5 + vnoise(x * 2.1, seed + 1) * 0.3 + vnoise(x * 4.3, seed + 2) * 0.2;
+  }
+
+  // ------------------------------------------------------------------- time
+  // Los Angeles civil time without Intl: US rule since 2007, second Sunday in
+  // March 02:00 to first Sunday in November 02:00.
+  function nthSunday(year, month, n) {
+    var d = new Date(Date.UTC(year, month, 1)).getUTCDay();
+    return 1 + ((7 - d) % 7) + (n - 1) * 7;
+  }
+  function laOffsetMin(utcMs) {
+    var y = new Date(utcMs).getUTCFullYear();
+    var start = Date.UTC(y, 2, nthSunday(y, 2, 2), 10, 0, 0);
+    var end = Date.UTC(y, 10, nthSunday(y, 10, 1), 9, 0, 0);
+    return (utcMs >= start && utcMs < end) ? -420 : -480;
+  }
+  function local(utcMs) {
+    var off = laOffsetMin(utcMs);
+    var d = new Date(utcMs + off * 60000);
+    return {
+      y: d.getUTCFullYear(), mo: d.getUTCMonth(), d: d.getUTCDate(),
+      h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds(),
+      dow: d.getUTCDay(), off: off, ms: utcMs + off * 60000
+    };
+  }
+  // Midnight starting Jan 1 in Los Angeles is always in standard time (UTC-8).
+  function newYearUtc(year) { return Date.UTC(year, 0, 1, 8, 0, 0); }
+  // Parse "2026-12-31T23:59:00-08:00" by hand (old browsers cannot). A time with
+  // no zone is taken as Los Angeles wall time.
+  function parseTime(str) {
+    var m = /^\s*(\d{4})-(\d\d?)-(\d\d?)(?:[T ](\d\d?):(\d\d)(?::(\d\d))?)?\s*(Z|[+-]\d\d:?\d\d)?\s*$/i.exec(String(str));
+    var u, z, sign, zh, zm;
+    if (!m) { return NaN; }
+    u = Date.UTC(+m[1], +m[2] - 1, +m[3], +(m[4] || 0), +(m[5] || 0), +(m[6] || 0));
+    z = m[7];
+    if (!z) {
+      u = u - laOffsetMin(u + 8 * 3600000) * 60000;
+      return u;
+    }
+    if (z === 'Z' || z === 'z') { return u; }
+    sign = z.charAt(0) === '-' ? -1 : 1;
+    z = z.slice(1).replace(':', '');
+    zh = parseInt(z.slice(0, 2), 10); zm = parseInt(z.slice(2, 4), 10);
+    return u - sign * (zh * 60 + zm) * 60000;
+  }
+
+  function optSecs(o) { return !(o && (o.secs === false || o.secs === 0 || o.secs === '0')); }
+  function optHourly(o) { return !!(o && o.gran === 'hour'); }
+  function optFwStep(o) {
+    var v = o && o.fwStep ? parseInt(o.fwStep, 10) : 3000;
+    if (!(v >= 250)) { v = 3000; }
+    return v;
+  }
+
+  function state(t, opts) {
+    var lo = local(t), o = { lo: lo };
+    var ys = newYearUtc(lo.y), ye = newYearUtc(lo.y + 1);
+    o.frac = clamp((t - ys) / (ye - ys), 0, 1);
+    o.diy = Math.round((Date.UTC(lo.y + 1, 0, 1) - Date.UTC(lo.y, 0, 1)) / 86400000);
+    o.doy = Math.floor((lo.ms - Date.UTC(lo.y, 0, 1)) / 86400000) + 1;
+    if (t - ys < FW_SHOW_MS) {
+      o.mode = 'party'; o.year = lo.y; o.since = t - ys; o.show = true;
+    } else if (opts && opts.mode === 'clock' || !(opts && opts.mode === 'count') && lo.mo !== 11) {
+      o.mode = 'clock'; o.year = lo.y;
+    } else {
+      o.mode = 'count'; o.year = lo.y + 1; o.rem = ye - t;
+      o.M = Math.ceil(o.rem / 60000);
+      o.S = Math.ceil(o.rem / 1000);
+      o.H = Math.ceil(o.rem / 3600000);
+    }
+    return o;
+  }
+
+  // ms between frames: fireworks, normal motion, or (ms=0) a still picture each minute
+  function nextDelay(t, opts) {
+    var st = state(t, opts), step;
+    if (st.mode === 'party') { return opts.fwMs; }
+    if (opts.ms > 0) { return opts.ms; }
+    step = st.mode === 'count' && st.rem <= 60000 ? 1000 : 60000;
+    return step - (t % step) + 40;
+  }
+
+  // Low-precision solar position (NOAA general solar position equations).
+  function sun(utcMs) {
+    var d = new Date(utcMs);
+    var doy = (utcMs - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86400000;
+    var g = 2 * Math.PI / 365 * (doy - 0.5);
+    var eq = 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g) -
+      0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));
+    var decl = 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) -
+      0.006758 * Math.cos(2 * g) + 0.000907 * Math.sin(2 * g) -
+      0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);
+    var utcMin = d.getUTCHours() * 60 + d.getUTCMinutes() + d.getUTCSeconds() / 60;
+    var tst = utcMin + eq + 4 * LON;
+    var ha = (tst / 4 - 180) * Math.PI / 180;
+    var lat = LAT * Math.PI / 180;
+    var cz = Math.sin(lat) * Math.sin(decl) + Math.cos(lat) * Math.cos(decl) * Math.cos(ha);
+    var el = 90 - Math.acos(clamp(cz, -1, 1)) * 180 / Math.PI;
+    var az = Math.atan2(Math.sin(ha), Math.cos(ha) * Math.sin(lat) - Math.tan(decl) * Math.cos(lat)) *
+      180 / Math.PI + 180;
+    return { el: el, az: az };
+  }
+
+  // --------------------------------------------------------------- drawing
+  function Gfx(w, h, arr) { this.w = w; this.h = h; this.a = arr; this.m = null; this.lim = 255; this.tag = 0; this.only = null; }
+  Gfx.prototype.px = function (x, y, v) {
+    x = x | 0; y = y | 0;
+    if (x < 0 || y < 0 || x >= this.w || y >= this.h) { return; }
+    v = v < 0 ? 0 : (v > this.lim ? this.lim : v | 0);
+    var i = y * this.w + x;
+    if (this.only && this.only[i] !== 1) { return; }
+    this.a[i] = v;
+    if (this.m) { this.m[i] = this.tag; }
+  };
+  Gfx.prototype.rect = function (x, y, w, h, v) {
+    x = x | 0; y = y | 0; w = w | 0; h = h | 0;
+    var x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y, x1 = x + w, y1 = y + h, i, j, r;
+    if (x1 > this.w) { x1 = this.w; }
+    if (y1 > this.h) { y1 = this.h; }
+    v = v < 0 ? 0 : (v > this.lim ? this.lim : v | 0);
+    for (j = y0; j < y1; j++) {
+      r = j * this.w;
+      for (i = x0; i < x1; i++) {
+        if (this.only && this.only[r + i] !== 1) { continue; }
+        this.a[r + i] = v; if (this.m) { this.m[r + i] = this.tag; }
+      }
+    }
+  };
+  Gfx.prototype.line = function (x0, y0, x1, y1, v) {
+    x0 = rnd(x0); y0 = rnd(y0); x1 = rnd(x1); y1 = rnd(y1);
+    var dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0);
+    var sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, e = dx + dy, e2, n = 0;
+    while (n++ < 4000) {
+      this.px(x0, y0, v);
+      if (x0 === x1 && y0 === y1) { break; }
+      e2 = 2 * e;
+      if (e2 >= dy) { e += dy; x0 += sx; }
+      if (e2 <= dx) { e += dx; y0 += sy; }
+    }
+  };
+  // Even-odd scanline fill; pts is a flat [x0, y0, x1, y1, ...] list.
+  Gfx.prototype.poly = function (pts, v) {
+    var n = pts.length / 2, i, j, y, ymin = 1e9, ymax = -1e9, xs, k, a, b, x0, x1;
+    for (i = 0; i < n; i++) {
+      if (pts[2 * i + 1] < ymin) { ymin = pts[2 * i + 1]; }
+      if (pts[2 * i + 1] > ymax) { ymax = pts[2 * i + 1]; }
+    }
+    ymin = Math.max(0, Math.floor(ymin)); ymax = Math.min(this.h - 1, Math.ceil(ymax));
+    for (y = ymin; y <= ymax; y++) {
+      xs = [];
+      for (i = 0, j = n - 1; i < n; j = i++) {
+        a = pts[2 * i + 1]; b = pts[2 * j + 1];
+        if ((a <= y + 0.5) !== (b <= y + 0.5)) {
+          xs.push(pts[2 * i] + (y + 0.5 - a) / (b - a) * (pts[2 * j] - pts[2 * i]));
+        }
+      }
+      xs.sort(function (p, q) { return p - q; });
+      for (k = 0; k + 1 < xs.length; k += 2) {
+        x0 = Math.ceil(xs[k] - 0.5); x1 = Math.floor(xs[k + 1] - 0.5);
+        if (x1 >= x0) { this.rect(x0, y, x1 - x0 + 1, 1, v); }
+      }
+    }
+  };
+  Gfx.prototype.disc = function (cx, cy, r, v) {
+    var y, w;
+    for (y = -r; y <= r; y++) {
+      w = Math.floor(Math.sqrt(r * r - y * y + r * 0.8));
+      this.rect(cx - w, cy + y, 2 * w + 1, 1, v);
+    }
+  };
+  Gfx.prototype.circle = function (cx, cy, r, v) {
+    var x = r, y = 0, e = 1 - r;
+    while (x >= y) {
+      this.px(cx + x, cy + y, v); this.px(cx - x, cy + y, v);
+      this.px(cx + x, cy - y, v); this.px(cx - x, cy - y, v);
+      this.px(cx + y, cy + x, v); this.px(cx - y, cy + x, v);
+      this.px(cx + y, cy - x, v); this.px(cx - y, cy - x, v);
+      y++;
+      if (e < 0) { e += 2 * y + 1; } else { x--; e += 2 * (y - x) + 1; }
+    }
+  };
+
+  // ----------------------------------------------------------------- fonts
+  // 5x7 label font, rows top to bottom, 5 bits per row.
+  var F5 = {
+    'A': '01110100011000111111100011000110001', 'B': '11110100011000111110100011000111110',
+    'C': '01110100011000010000100001000101110', 'D': '11110100011000110001100011000111110',
+    'E': '11111100001000011110100001000011111', 'F': '11111100001000011110100001000010000',
+    'G': '01110100011000010111100011000101111', 'H': '10001100011000111111100011000110001',
+    'I': '01110001000010000100001000010001110', 'J': '00111000100001000010000101001001100',
+    'K': '10001100101010011000101001001010001', 'L': '10000100001000010000100001000011111',
+    'M': '10001110111010110101100011000110001', 'N': '10001110011010110011100011000110001',
+    'O': '01110100011000110001100011000101110', 'P': '11110100011000111110100001000010000',
+    'Q': '01110100011000110001101011001001101', 'R': '11110100011000111110101001001010001',
+    'S': '01111100001000001110000010000111110', 'T': '11111001000010000100001000010000100',
+    'U': '10001100011000110001100011000101110', 'V': '10001100011000110001100010101000100',
+    'W': '10001100011000110101101011101110001', 'X': '10001100010101000100010101000110001',
+    'Y': '10001100010101000100001000010000100', 'Z': '11111000010001000100010001000011111',
+    '0': '01110100011001110101110011000101110', '1': '00100011000010000100001000010001110',
+    '2': '01110100010000100010001000100011111', '3': '11110000010000101110000010000111110',
+    '4': '00010001100101010010111110001000010', '5': '11111100001111000001000011000101110',
+    '6': '00110010001000011110100011000101110', '7': '11111000010001000100010000100001000',
+    '8': '01110100011000101110100011000101110', '9': '01110100011000101111000010001001100',
+    ' ': '00000000000000000000000000000000000', ':': '00000001000010000000001000010000000',
+    '.': '00000000000000000000000000110001100', '-': '00000000000000001110000000000000000',
+    '/': '00001000010001000100010001000010000', '%': '11000110010001000100010001001100011',
+    '!': '00100001000010000100001000000000100', ',': '00000000000000000000001100010001000',
+    '+': '00000001000010011111001000010000000'
+  };
+  // 3x5 font for the sign on the hill.
+  var F3 = {
+    'H': '101101111101101', 'O': '111101101101111', 'L': '100100100100111',
+    'Y': '101101010010010', 'W': '101101101111101', 'D': '110101101101110'
+  };
+  // 7x10 chunky digits for the big number; ':' is 2 wide.
+  var BIG = {
+    '0': '0111110111111111000111100011110001111000111100011110001111111110111110',
+    '1': '0001100001110001111000001100000110000011000001100000110001111110111111',
+    '2': '0111110111111111000110000011000011100111100111000111000011111111111111',
+    '3': '0111110111111111000110000011001111000111100000011110001111111110111110',
+    '4': '0000111000111100110110110011110001111111111111110000011000001100000110',
+    '5': '1111111111111111000001111110111111100000110000011100011111111101111100',
+    '6': '0111110111111111000001111110111111111000111100011110001111111110111110',
+    '7': '1111111111111100000110000110000011000011000001100001100000110000011000',
+    '8': '0111110111111111000111100011011111011111111100011110001111111110111110',
+    '9': '0111110111111111000111100011111111101111110000011000001111111110111110',
+    ':': '00001111000011110000'
+  };
+  function bigCols(ch) { return ch === ':' ? 2 : (ch === ' ' ? 4 : 7); }
+  function textW(str, s) { return (str.length * 6 - 1) * s; }
+  function bigW(str, s) {
+    var i, w = 0;
+    for (i = 0; i < str.length; i++) { w += bigCols(str.charAt(i)) + (i ? 1 : 0); }
+    return w * s;
+  }
+  function glyphs(g, str, x, y, s, v, font, cols, rows, big) {
+    var i, r, c, ch, gl, cw;
+    for (i = 0; i < str.length; i++) {
+      ch = str.charAt(i);
+      gl = font[ch];
+      cw = big ? bigCols(ch) : cols;
+      if (gl) {
+        for (r = 0; r < rows; r++) {
+          for (c = 0; c < cw; c++) {
+            if (gl.charAt(r * cw + c) === '1') { g.rect(x + c * s, y + r * s, s, s, v); }
+          }
+        }
+      }
+      x += (cw + 1) * s;
+    }
+  }
+  function text(g, str, x, y, s, v) { glyphs(g, str, x, y, s, v, F5, 5, 7, false); }
+  function outlined(g, str, x, y, s, fill, edge, big) {
+    var dx, dy, f = big ? BIG : F5, c = big ? 7 : 5, r = big ? 10 : 7;
+    for (dy = -1; dy <= 1; dy++) {
+      for (dx = -1; dx <= 1; dx++) {
+        if (dx || dy) { glyphs(g, str, x + dx, y + dy, s, edge, f, c, r, big); }
+      }
+    }
+    if (big) { glyphs(g, str, x + 2, y + 2, s, edge, f, c, r, true); }
+    glyphs(g, str, x, y, s, fill, f, c, r, big);
+  }
+
+  // ---------------------------------------------------------------- layout
+  function layoutFor(W, H, kForce) {
+    var k = kForce ? parseInt(kForce, 10) : Math.max(1, rnd(Math.min(W, H) / NOM));
+    if (!(k >= 1)) { k = 1; }
+    return { k: k, LW: Math.ceil(W / k), LH: Math.ceil(H / k) };
+  }
+  function layout(LW, LH) {
+    var L = { LW: LW, LH: LH };
+    L.portrait = LH >= LW;
+    L.hudY = LH - HUD_H;
+    L.seaY = rnd(LH * 0.64);
+    L.cx = L.portrait ? rnd(LW * 0.52) : rnd(LW * 0.64);
+    L.cl = L.cx - 62;
+    L.hillW = L.cl + 30;
+    L.pierY = rnd(L.seaY + (L.hudY - L.seaY) * 0.36);
+    L.pierX = rnd(LW * (L.portrait ? 0.50 : 0.62));
+    L.bargeX = rnd(L.portrait ? LW * 0.27 : L.cl * 0.55);
+    L.bargeY = L.seaY + rnd((L.hudY - L.seaY) * 0.22);
+    if (L.portrait) { L.cdx = LW >> 1; L.cdw = LW - 14; L.cdBot = L.seaY - 92; }
+    else { L.cdx = rnd(L.cl * 0.5) + 2; L.cdw = L.cl - 14; L.cdBot = L.seaY - 64; }
+    L.cdTop = 7;
+    return L;
+  }
+  function shoreY(L, x) {
+    var a = L.seaY + (L.hudY - L.seaY) * 0.80, b = L.seaY + (L.hudY - L.seaY) * 0.46;
+    return rnd(a + (b - a) * Math.pow(clamp(x / L.LW, 0, 1), 1.5));
+  }
+  function hillH(L, x) {
+    var u = x / L.hillW, hc = L.hillW * 0.19, hw = L.hillW * 0.25;
+    if (u >= 1) { return 0; }
+    return 30 * Math.pow(1 - u, 0.9) + 24 * Math.exp(-((x - hc) / hw) * ((x - hc) / hw)) +
+      (fbm(x * 0.09, 40) - 0.5) * 6 * Math.min(1, (1 - u) * 4);
+  }
+  function ridgeH(L, x) {
+    var bx = L.cx + 50, e = (x - bx) / 30;
+    return 33 + 22 * fbm(x * 0.03, 11) + 12 * Math.exp(-e * e);
+  }
+
+  // ----------------------------------------------------------------- scene
+  function environ(t, mi) {
+    var s = sun(t), lo = local(t), E = {};
+    E.sun = s;
+    E.d = smooth((s.el + 7) / 13);
+    E.n = 1 - E.d;
+    E.night = E.d < 0.12;
+    E.mi = mi;
+    E.ep = Math.floor(mi / 10);
+    var h = lo.h + lo.mi / 60;
+    E.lit = E.n * (h >= 16 && h < 22 ? 0.56 : (h >= 22 || h < 2 ? 0.44 : (h < 5 ? 0.22 : 0.34)));
+    E.eve = (lo.mo === 11 && lo.d === 31) || (lo.mo === 0 && lo.d === 1);
+    return E;
+  }
+
+  function drawSky(g, L, E) {
+    var x, y, f, v, d = E.d, top, hor, p, row, sx, sy, i, N;
+    top = d < 0.5 ? lerp(0, 112, smooth(d / 0.5)) : lerp(112, 168, (d - 0.5) / 0.5);
+    hor = lerp(0, 255, smooth(d / 0.45));
+    p = d < 0.5 ? lerp(3, 1.3, d / 0.5) : 1.3;
+    for (y = 0; y < L.seaY; y++) {
+      f = 1 - y / L.seaY;
+      v = clamp(top + (hor - top) * Math.pow(1 - f, p), 0, 255) | 0;
+      if (v < 12) { v = 0; }
+      row = y * L.LW;
+      for (x = 0; x < L.LW; x++) { g.a[row + x] = v; }
+    }
+    // stars, only where the sky is pure black
+    if (d < 0.4) {
+      N = Math.floor(L.LW * L.seaY / 300 * (0.4 - d) / 0.4);
+      for (i = 0; i < N; i++) {
+        sx = Math.floor(hashf(i, 1, 2) * L.LW);
+        sy = Math.floor(hashf(i, 3, 4) * L.seaY * 0.86);
+        if (g.a[sy * L.LW + sx] === 0 && hashf(i, E.ep, 9) > 0.07) {
+          g.a[sy * L.LW + sx] = 255;
+          if (i % 19 === 0) {
+            g.px(sx - 1, sy, 255); g.px(sx + 1, sy, 255); g.px(sx, sy - 1, 255); g.px(sx, sy + 1, 255);
+          }
+        }
+      }
+    }
+    // rising sun, to the right of downtown in winter
+    if (E.sun.el > -1.5 && E.sun.el < 14 && d > 0.3 && E.sun.az < 180) {
+      sx = rnd(L.cx + (E.sun.az - 100) / 56 * L.LW);
+      sy = rnd(L.seaY - 30 - E.sun.el * 5);
+      if (sx > -10 && sx < L.LW + 10) {
+        g.disc(sx, sy, 9, 0);
+        g.disc(sx, sy, 8, 255);
+        for (i = 0; i < 12; i++) {
+          g.line(sx + Math.cos(i * 0.5236) * 12, sy + Math.sin(i * 0.5236) * 12, sx + Math.cos(i * 0.5236) * (i % 2 ? 14 : 16), sy + Math.sin(i * 0.5236) * (i % 2 ? 14 : 16), 0);
+        }
+      }
+    }
+  }
+  function drawClouds(g, L, E, a) {
+    var i, sx, sy;
+    if (E.d > 0.6) {
+      for (i = 0; i < 3; i++) {
+        if (L.portrait) {
+          sx = Math.floor((hashf(i, 50, 1) * (L.LW + 80) + a / (2 + i)) % (L.LW + 80)) - 40;
+          sy = rnd(lerp(L.cdBot + 12, L.seaY - 62, i / 2));
+        } else {                              // beside the countdown, so they stay put
+          sx = rnd(lerp(L.cl + 14, L.LW - 60, i / 2 + 0.12 * hashf(i, 50, 2)));
+          sy = rnd(L.seaY * (0.14 + 0.2 * hashf(i, 50, 3) + 0.12 * i));
+        }
+        cloud(g, sx, sy, 17 + 6 * i, 0);
+      }
+    }
+  }
+  function cloud(g, x, y, w, edge) {
+    var h = Math.max(5, rnd(w * 0.3)), a = rnd(w * 0.3), b = rnd(w * 0.62);
+    g.rect(x + 1, y - 3, w - 2, 3, 255);
+    g.rect(x + a - 2, y - h + 1, b - a + 3, h - 3, 255);
+    g.rect(x + b, y - h + 3, w - b - 3, h - 5, 255);
+    g.rect(x + 1, y, w - 2, 1, edge);
+    g.rect(x, y - 3, 1, 3, edge); g.rect(x + w - 1, y - 3, 1, 3, edge);
+    g.rect(x + 1, y - 4, a - 3, 1, edge);
+    g.rect(x + a - 3, y - h + 1, 1, h - 4, edge);
+    g.rect(x + a - 2, y - h, b - a + 3, 1, edge);
+    g.rect(x + b + 1, y - h + 1, 1, 2, edge);
+    g.rect(x + b + 1, y - h + 2, w - b - 4, 1, edge);
+    g.rect(x + w - 3, y - h + 3, 1, h - 6, edge);
+    g.rect(x + w - 3, y - 4, 2, 1, edge);
+  }
+
+  function drawMountains(g, L, E) {
+    var x, y, top, hgt, snow, v, d = E.d, up, nt = E.night;
+    var body = nt ? 0 : lerp(34, 182, d), dark = nt ? 0 : lerp(18, 118, d), snowV = nt ? 40 : lerp(112, 255, d), edge = lerp(70, 0, smooth(d * 2));
+    for (x = 0; x < L.LW; x++) {
+      hgt = ridgeH(L, x);
+      top = rnd(L.seaY - hgt);
+      snow = 40 + (fbm(x * 0.19, 21) - 0.5) * 12;
+      up = ridgeH(L, x + 2) < hgt - 0.6;
+      for (y = top; y < L.seaY; y++) {
+        v = body;
+        if (up && ((x + y) % 3 === 0 || y - top < 3)) { v = dark; }
+        if (L.seaY - y > snow) { v = up && (x + y) % 4 === 0 ? body : snowV; }
+        else if (L.seaY - y > snow - 6 && hashf(x >> 1, y >> 1, 6) < 0.45) { v = snowV; }
+        g.px(x, y, v);
+      }
+      if (nt) { g.px(x, top, (x & 1) ? 255 : 0); }
+      else {
+        g.px(x, top, edge);
+        if (rnd(L.seaY - ridgeH(L, x + 1)) > top + 1) { g.rect(x, top, 1, rnd(L.seaY - ridgeH(L, x + 1)) - top, edge); }
+        if (rnd(L.seaY - ridgeH(L, x - 1)) > top + 1) { g.rect(x, top, 1, rnd(L.seaY - ridgeH(L, x - 1)) - top, edge); }
+      }
+    }
+  }
+
+  function drawHills(g, L, E) {
+    var x, y, top, v, d = E.d, i, sx, sy, s, ox, oy, nt = E.night;
+    var body = nt ? 0 : lerp(18, 112, d), speck = lerp(0, 40, d), hi = nt ? 0 : lerp(30, 176, d), edge = lerp(48, 0, smooth(d * 2));
+    for (x = 0; x < L.hillW; x++) {
+      top = rnd(L.seaY - hillH(L, x));
+      for (y = top; y < L.seaY; y++) {
+        v = body;
+        if (hashf(x >> 1, y, 31) < 0.14) { v = speck; }
+        else if (hashf(x, y >> 1, 32) < 0.10 && y - top < 12) { v = hi; }
+        g.px(x, y, v);
+        if (nt && y > top + 3 && hashf(x, y, 33) < 0.022 * E.lit / 0.4) { g.px(x, y, 255); }
+      }
+      g.px(x, top, nt ? 255 : edge);
+    }
+    // the sign: white letters on a dark patch so they still read at this size
+    s = 'HOLLYWOOD';
+    sx = rnd(L.hillW * 0.19) - 17; if (sx < 2) { sx = 2; }
+    sy = L.seaY - 34;
+    g.rect(sx - 1, sy - 1, 37, 7, 0);
+    glyphs(g, s, sx, sy, 1, 255, F3, 3, 5, false);
+    // Griffith Observatory on the ridge
+    ox = rnd(L.hillW * 0.50); oy = rnd(L.seaY - hillH(L, ox)) + 1;
+    g.rect(ox - 9, oy - 5, 19, 6, 255);
+    g.rect(ox - 10, oy - 6, 21, 1, 0); g.rect(ox - 10, oy - 5, 1, 6, 0); g.rect(ox + 10, oy - 5, 1, 6, 0);
+    for (i = -7; i <= 7; i += 2) { if (i < -1 || i > 1) { g.rect(ox + i, oy - 3, 1, 3, 0); } }
+    g.disc(ox, oy - 8, 4, nt ? 255 : 0); g.rect(ox - 4, oy - 8, 9, 2, nt ? 255 : 0);
+    if (nt) { g.disc(ox, oy - 8, 3, 0); g.rect(ox - 3, oy - 7, 7, 1, 0); }
+    else { g.px(ox - 2, oy - 10, 255); g.px(ox - 1, oy - 11, 255); }
+    g.disc(ox - 8, oy - 7, 1, nt ? 255 : 0); g.disc(ox + 8, oy - 7, 1, nt ? 255 : 0);
+  }
+
+  function windows(g, E, id, x, y, w, h, tone, pat) {
+    var wx, wy, key, ph, lit = E.lit * (0.55 + 0.6 * hashf(id, 77, 7)), on = E.lit > 0.02, sx, sy, kx, ky;
+    if (E.d > 0.3 && pat === 2) { for (wy = y; wy < y + h; wy += 3) { g.rect(x, wy, w, 1, (tone - 60) * E.d); } }
+    if (E.d > 0.3 && pat === 3) { for (wx = x; wx < x + w; wx += 2) { g.rect(wx, y, 1, h, (tone - 55) * E.d); } }
+    if (E.d > 0.3 && pat === 1) {
+      for (wy = y; wy < y + h; wy += 2) { for (wx = x; wx < x + w; wx += 2) { g.px(wx, wy, (tone - 75) * E.d); } }
+    }
+    if (!on) { return; }
+    // lit windows: dots, floor dashes or vertical dashes, so towers differ at night
+    sx = pat === 3 ? 3 : (pat === 2 ? 1 : 2);
+    sy = pat === 2 ? 3 : (pat === 3 ? 1 : 2);
+    if (pat === 1) { lit *= 0.8; }
+    for (wy = y; wy < y + h; wy += sy) {
+      for (wx = x; wx < x + w; wx += sx) {
+        kx = pat === 2 ? (wx - x) >> 1 : wx - x; ky = pat === 3 ? (wy - y) >> 1 : wy - y;
+        key = id * 4099 + kx * 61 + ky;
+        ph = hashi(key, 3, 3) % 120;
+        if (hashf(key, Math.floor((E.mi + ph) / 120), 8) < lit) { g.px(wx, wy, 255); }
+      }
+    }
+  }
+  function slab(g, E, id, x, w, h, tone, pat, plain) {
+    var top = E.by - h, sw = Math.max(1, Math.floor(w * 0.34)), i;
+    g.rect(x, top, w, h + 6, tone * E.d);
+    g.rect(x + w - sw, top, sw, h + 6, Math.max(0, tone - 80) * E.d);
+    windows(g, E, id, x + 2, top + 3, w - 3, h - 3, tone, pat);
+    if (E.d > 0.2) { g.rect(x, top, 1, h + 6, 0); g.rect(x, top, w, 1, 0); g.rect(x + w - 1, top, 1, h + 6, 0); }
+    else if (E.night) {
+      if (plain) { for (i = x; i < x + w; i += 2) { g.px(i, top, 255); } }
+      else { g.rect(x, top, w, 1, 255); g.rect(x, top, 1, h, 255); }
+    }
+  }
+  function cap(g, E, x, top, w, h, tone) {
+    g.rect(x, top - h, w, h, tone * E.d);
+    if (E.d > 0.2) { g.rect(x, top - h, 1, h, 0); g.rect(x, top - h, w, 1, 0); g.rect(x + w - 1, top - h, 1, h, 0); }
+    else if (E.night) { g.rect(x, top - h, 1, h, 255); g.rect(x, top - h, w, 1, 255); }
+  }
+
+  function crown(g, E, pts, tone) {
+    var i, c = E.d > 0.2 ? 25 : (E.night ? 255 : -1);
+    g.poly(pts, tone * E.d);
+    if (c < 0) { return; }
+    for (i = 0; i + 3 < pts.length; i += 2) { g.line(pts[i], pts[i + 1], pts[i + 2], pts[i + 3], c); }
+  }
+  function drawCity(g, L, E) {
+    var cx = L.cx, by = L.seaY - 1, i, x, h, w, d = E.d, lite = E.lit > 0.05, nt = E.night, e;
+    E.by = by;
+    // low and mid-rise filler behind the towers
+    for (i = 0; i < 26; i++) {
+      x = cx - 70 + i * 6 + (hashi(i, 60, 1) % 3);
+      w = 5 + (hashi(i, 61, 1) % 4);
+      h = 12 + (hashi(i, 62, 1) % 22);
+      slab(g, E, 200 + i, x, w, h, 150 + (hashi(i, 63, 1) % 70), 1 + (i % 3), true);
+    }
+    // --- towers, back to front. Shapes after the real ones, placement stylised.
+    slab(g, E, 1, cx - 62, 14, 54, 92, 3);                     // Bank of America Plaza (dark slab)
+    slab(g, E, 2, cx - 47, 11, 50, 150, 2);                    // Wells Fargo Center (knife edge)
+    crown(g, E, [cx - 47, by - 50, cx - 47, by - 56, cx - 36, by - 50], 150);
+    slab(g, E, 3, cx - 36, 13, 50, 178, 1);                    // Two California Plaza (stepped)
+    cap(g, E, cx - 34, by - 50, 9, 3, 178); cap(g, E, cx - 32, by - 53, 5, 3, 178);
+    slab(g, E, 4, cx - 22, 13, 50, 135, 3);                    // Gas Company Tower (cut crown)
+    crown(g, E, [cx - 20, by - 50, cx - 17, by - 56, cx - 12, by - 56, cx - 10, by - 50], 110);
+    slab(g, E, 6, cx + 7, 8, 51, 70, 3);                       // City National Plaza, twin dark slabs
+    slab(g, E, 7, cx + 17, 8, 51, 70, 3);
+    slab(g, E, 5, cx - 9, 15, 62, 205, 2);                     // U.S. Bank Tower (round stepped crown)
+    cap(g, E, cx - 7, by - 62, 11, 8, 205); cap(g, E, cx - 6, by - 70, 9, 6, 222);
+    g.rect(cx - 6, by - 76, 9, 2, lite ? 255 : 90 * d + 10);
+    if (lite) { g.rect(cx - 5, by - 78, 7, 1, 255); g.rect(cx - 6, by - 73, 9, 1, 255); }
+    slab(g, E, 8, cx + 27, 10, 64, 62, 3);                     // Aon Center (dark slab, bright top band)
+    g.rect(cx + 28, by - 63, 8, 2, lite ? 255 : 200 * d);
+    slab(g, E, 9, cx + 37, 12, 48, 120, 1);                    // Figueroa at Wilshire (gabled top)
+    crown(g, E, [cx + 37, by - 48, cx + 43, by - 54, cx + 49, by - 48], 120);
+    slab(g, E, 11, cx + 58, 11, 53, 232, 1);                   // 777 Tower (pale)
+    slab(g, E, 12, cx + 68, 9, 47, 168, 2);                    // glass towers to the south
+    crown(g, E, [cx + 68, by - 47, cx + 68, by - 52, cx + 77, by - 47], 168);
+    slab(g, E, 13, cx + 76, 8, 38, 140, 3);
+    slab(g, E, 10, cx + 45, 12, 58, 188, 2);                   // Wilshire Grand (sail top and spire)
+    crown(g, E, [cx + 45, by - 58, cx + 45, by - 68, cx + 49, by - 67, cx + 57, by - 58], 215);
+    g.rect(cx + 47, by - 84, 1, 17, lite ? 255 : 25);
+    if (lite) { g.rect(cx + 45, by - 66, 1, 60, 255); g.rect(cx + 46, by - 66, 1, 60, 0); g.px(cx + 47, by - 85, 255); g.px(cx + 46, by - 84, 255); g.px(cx + 48, by - 84, 255); }
+    // City Hall, pale stone with its stepped pyramid top; floodlit at night
+    x = cx - 79; h = lerp(225, 246, d); e = lerp(90, 25, d);
+    g.rect(x, by - 13, 17, 19, h); g.rect(x + 5, by - 28, 7, 16, h);
+    g.rect(x + 6, by - 31, 5, 3, h); g.rect(x + 7, by - 33, 3, 2, h); g.rect(x + 8, by - 36, 1, 3, h);
+    g.rect(x + 5, by - 28, 1, 15, 25); g.rect(x + 11, by - 28, 1, 15, e);
+    g.rect(x, by - 13, 17, 1, e); g.rect(x, by - 13, 1, 13, e); g.rect(x + 16, by - 13, 1, 13, e);
+    for (i = 0; i < 6; i++) { g.px(x + 7, by - 26 + i * 2, 60); g.px(x + 9, by - 26 + i * 2, 60); }
+    for (i = 0; i < 7; i++) { g.px(x + 2 + i * 2, by - 10, 60); g.px(x + 2 + i * 2, by - 7, 60); }
+    if (lite) { g.px(x + 8, by - 37, 255); }
+    // low coast in front of everything: Santa Monica shore
+    for (x = L.cl - 24; x < L.LW; x += 3) {
+      h = 2 + (hashi(x, 70, 1) % 4);
+      g.rect(x, by + 1 - h, 3, h + 2, lerp(0, 86, d));
+      if (lite && hashf(x, 71, E.ep) < 0.5) { g.px(x + 1, by - h + 2, 255); }
+    }
+  }
+  function ferris(g, L, E, turn) {
+    var fx = Math.min(L.cx + 96, L.LW - 44), fy = L.seaY - 11, r = 8, i, a, lite = E.lit > 0.05;
+    var c = lite ? 255 : 0;
+    g.line(fx, fy, fx - 5, fy + 10, 0); g.line(fx, fy, fx + 5, fy + 10, 0);
+    if (!lite) { g.circle(fx, fy, r, 0); }
+    for (i = 0; i < 8; i++) {
+      a = (i / 8 + turn) * 2 * Math.PI;
+      if (!lite) { g.line(fx, fy, fx + Math.cos(a) * r, fy + Math.sin(a) * r, 0); }
+      g.px(rnd(fx + Math.cos(a) * r), rnd(fy + Math.sin(a) * r), c);
+      if (lite) {
+        g.px(rnd(fx + Math.cos(a + 0.39) * r), rnd(fy + Math.sin(a + 0.39) * r), 255);
+        g.px(rnd(fx + Math.cos(a) * r * 0.5), rnd(fy + Math.sin(a) * r * 0.5), 255);
+      }
+    }
+    g.px(fx, fy, c);
+  }
+
+  function drawSea(g, L, E) {
+    var x, y, f, v, j, yy, len, gp, d = E.d, far = E.night ? 0 : lerp(26, 150, d), near = E.night ? 0 : lerp(10, 104, d), row, n, p;
+    for (y = L.seaY; y < L.LH; y++) {
+      f = (y - L.seaY) / (L.LH - L.seaY);
+      v = lerp(far, near, Math.pow(f, 0.7)) | 0;
+      row = y * L.LW;
+      for (x = 0; x < L.LW; x++) { g.a[row + x] = v; g.m[row + x] = 2; }
+    }
+    g.rect(0, L.seaY, L.LW, 1, lerp(0, 235, d));
+  }
+  // tone 0..255, dithered, only on water (and sand when shore is set)
+  function wet(o, B, x, y, tone, shore) {
+    var i = y * o.w + x, m;
+    if (x < 0 || x >= o.w || y < 0 || y >= o.h) { return; }
+    m = B.m[i];
+    if (m === 2 || (shore && m === 3)) { o.a[i] = tone > (BAYER[(y & 3) * 4 + (x & 3)] + 0.5) * 15.9375 ? 1 : 0; }
+  }
+  function liveSea(o, B, L, a) {
+    var E = B.E, d = E.d, j = 0, yy = L.seaY + 3, x, n, len, gp, p, q, i, sh, f, y, on = lerp(0.3, 0.6, d);
+    while (yy < L.hudY) {
+      sh = rnd(Math.sin(a * 0.55 + j * 0.9) * (1.5 + j * 0.45));
+      x = -Math.floor(hashf(j, 80, 1) * 24) - 12; n = 0;
+      while (x < L.LW + 12 && n++ < 200) {
+        len = 2 + Math.floor(hashf(j, n, 81) * (4 + j * 0.9));
+        p = hashf(j, n, 82);
+        q = (p + a / (5 + 6 * hashf(j, n, 84))) % 1;      // each glint comes and goes on its own
+        if (q < on) { for (i = 0; i < len; i++) { wet(o, B, x + sh + i, yy, 255); } }
+        else if (q > 0.84 && d > 0.4) { for (i = 0; i < len; i++) { wet(o, B, x + sh + i, yy, 0); } }
+        gp = 3 + Math.floor(hashf(j, n, 83) * (7 + j * 1.6));
+        x += len + gp;
+      }
+      yy += 2 + Math.floor(j * 0.55);
+      j++;
+    }
+    if (E.lit > 0.05) {                                   // city lights on the water
+      for (y = L.seaY + 1; y < L.seaY + 30; y++) {
+        f = 1 - (y - L.seaY) / 30;
+        for (x = L.cl - 8; x < L.cx + 92; x++) {
+          if (hashf(x >> 1, 90, 1) < 0.34 &&
+              hashf(x, y >> 1, 91 + Math.floor(a * 0.7 + hashf(x, y >> 1, 92))) < 0.42 * f * f) { wet(o, B, x, y, 255); }
+        }
+      }
+    }
+  }
+  function liveSurf(o, B, L, a) {
+    var d = B.E.d, sea = B.E.night ? 0 : lerp(10, 104, d), damp = lerp(30, 150, d), x, y, sy, e;
+    for (x = 0; x < L.LW; x++) {
+      sy = shoreY(L, x);
+      e = sy + rnd(3.5 + 3 * Math.sin(a * 0.75 - x * 0.013) + 1.2 * Math.sin(x * 0.11 + a * 0.4));
+      for (y = sy - 2; y < e - 1; y++) { wet(o, B, x, y, sea, true); }
+      for (y = Math.max(e, sy); y < sy + 10; y++) { wet(o, B, x, y, damp, true); }
+      wet(o, B, x, e, 255, true); wet(o, B, x, e - 1, 255, true);
+      if (hashf(x >> 2, 96, Math.floor(a / 1.5)) < 0.45) { wet(o, B, x, e - 4, 255, true); }
+    }
+  }
+  function liveStars(o, B, L, a) {
+    var d = B.E.d, N, i, k;
+    if (d >= 0.4) { return; }
+    N = Math.floor(L.LW * L.seaY / 300 * (0.4 - d) / 0.4);
+    for (i = 0; i < N; i++) {
+      if (i % 19 === 0 || hashf(i, Math.floor(a / 1.2 + hashf(i, 5, 5)), 10) > 0.07) { continue; }
+      k = Math.floor(hashf(i, 3, 4) * L.seaY * 0.86) * L.LW + Math.floor(hashf(i, 1, 2) * L.LW);
+      if (B.m[k] === 1) { o.a[k] = 0; }
+    }
+  }
+
+  function drawBarge(g, L, E) {
+    var x = L.bargeX, y = L.bargeY, nt = E.d < 0.5;
+    if (nt) { g.rect(x - 9, y - 4, 19, 9, 0); }
+    g.rect(x - 8, y, 17, 2, 0); g.rect(x - 7, y + 2, 15, 1, 0);
+    g.rect(x - 6, y - 3, 4, 3, 0); g.rect(x - 1, y - 1, 7, 1, 0);
+    if (nt) {
+      g.rect(x - 8, y, 17, 1, 255); g.px(x - 8, y + 1, 255); g.px(x + 8, y + 1, 255); g.rect(x - 7, y + 2, 15, 1, 255);
+      g.rect(x - 6, y - 3, 4, 1, 255); g.px(x - 6, y - 2, 255); g.px(x - 3, y - 2, 255);
+      g.px(x - 5, y - 5, 255); g.px(x + 1, y - 2, 255); g.px(x + 4, y - 2, 255); g.px(x + 7, y - 2, 255);
+      g.rect(x - 5, y + 5, 3, 1, 255); g.rect(x + 2, y + 5, 4, 1, 255);
+    } else { g.rect(x - 9, y + 3, 19, 1, 255); }
+  }
+
+  function drawBeach(g, L, E) {
+    var x, y, sy, d = E.d, sand = lerp(74, 236, d), wet = lerp(30, 172, d), v;
+    g.tag = 3;
+    for (x = 0; x < L.LW; x++) {
+      sy = shoreY(L, x);
+      for (y = sy; y < L.hudY; y++) {
+        v = y - sy < 4 ? wet : sand;
+        if (y - sy >= 4 && hashf(x, y, 95) < 0.035) { v = lerp(0, 120, d); }
+        g.px(x, y, v);
+      }
+    }
+    g.tag = 0;
+  }
+
+  function drawPier(g, L, E) {
+    var x, y = L.pierY, x0 = L.pierX, lite = E.lit > 0.05, i, bx, night = E.d < 0.5;
+    // bluff where the pier meets the land
+    g.poly([L.LW - 30, shoreY(L, L.LW - 30) + 2, L.LW - 18, y - 1, L.LW - 7, y - 7, L.LW, y - 10, L.LW, L.hudY, L.LW - 36, L.hudY], E.night ? 0 : lerp(20, 132, E.d));
+    if (E.night) { for (x = L.LW - 36; x < L.LW; x++) { if (hashf(x, 99, 1) < 0.5) { g.px(x, L.hudY - 2 - (hashi(x, 99, 2) % 26), 255); } } }
+    if (!night) { g.line(L.LW - 30, shoreY(L, L.LW - 30) + 2, L.LW - 18, y - 1, 0); g.line(L.LW - 18, y - 1, L.LW - 7, y - 7, 0); g.line(L.LW - 7, y - 7, L.LW, y - 10, 0); }
+    for (x = x0 + 2; x < L.LW; x += 5) { g.rect(x, y, 1, Math.max(3, Math.min(shoreY(L, x) - y + 2, 22)), 0); }
+    g.rect(x0, y, L.LW - x0, 2, 0);
+    if (night) { g.rect(x0, y - 1, L.LW - x0, 1, 255); }
+    else { for (x = x0; x < L.LW; x += 2) { g.px(x, y - 2, 0); } }
+    // the twin buildings at the end of Malibu Pier
+    for (i = 0; i < 2; i++) {
+      bx = x0 + 1 + i * 11;
+      g.rect(bx, y - 7, 8, 7, 255);
+      g.rect(bx, y - 7, 8, 1, 0); g.rect(bx, y - 7, 1, 7, 0); g.rect(bx + 7, y - 7, 1, 7, 0);
+      g.poly([bx - 1, y - 7, bx + 2, y - 11, bx + 6, y - 11, bx + 9, y - 7], 0);
+      if (night) { g.line(bx - 1, y - 8, bx + 2, y - 12, 255); g.rect(bx + 2, y - 12, 5, 1, 255); g.line(bx + 6, y - 12, bx + 9, y - 8, 255); }
+      g.px(bx + 3, y - 4, 0); g.px(bx + 5, y - 4, 0); g.px(bx + 3, y - 3, 0);
+    }
+    // lamps along the deck
+    for (x = x0 + 27; x < L.LW - 6; x += 9) {
+      g.rect(x, y - 5, 1, 5, night ? 255 : 0);
+      g.px(x, y - 6, lite ? 255 : 0);
+      if (lite) { g.px(x - 1, y - 6, 255); g.px(x + 1, y - 6, 255); g.px(x, y + 4, 255); g.px(x, y + 7, 255); g.px(x, y + 11, 255); }
+    }
+  }
+
+  function palm(g, L, E, px, topY, lean, r, id, a0) {
+    var baseY = L.hudY, i, q, t, x, y, a, ex, ey, mx, my, steps = baseY - topY, night = E.d < 0.5, pass, c, k, ox, oy;
+    var OX = [1, -1, 0], OY = [0, 0, -1];
+    var sw = 1.5 * Math.sin(a0 * 0.9 + id * 1.9) + 1.1 * Math.sin(a0 * 0.37 + id * 2.3);
+    lean += sw;
+    for (pass = night ? 0 : 3; pass < 4; pass++) {
+      c = pass < 3 ? 255 : 0; ox = pass < 3 ? OX[pass] : 0; oy = pass < 3 ? OY[pass] : 0;
+      for (i = 0; i <= steps; i++) {
+        t = i / steps;
+        x = rnd(px + lean * t * t); y = baseY - i;
+        if (pass === 3 || (pass < 2 && y % 2 === 0)) {
+          g.px(x + ox, y, c); g.px(x + 1 + ox, y, c);
+          if (t < 0.4) { g.px(x - 1 + ox, y, c); }
+        }
+      }
+      x = rnd(px + lean); y = topY;
+      for (i = 0; i < 12; i++) {
+        a = Math.PI * (1.0 + (i / 11)) + (hashf(id, i, 3) - 0.5) * 0.2;
+        mx = x + Math.cos(a) * r * 0.6; my = y + Math.sin(a) * r * 0.55;
+        ex = x + Math.cos(a) * r * 1.08 + sw * 0.9; ey = y + Math.sin(a) * r * 0.62 + r * 0.5 + 1.2 * Math.sin(a0 * 1.6 + i * 1.3 + id);
+        g.line(x + ox, y + oy, mx + ox, my + oy, c); g.line(mx + ox, my + oy, ex + ox, ey + oy, c);
+        if (pass === 3) {
+          g.line(x, y + 1, mx, my + 1, c);
+          for (q = 0.35; q < 1; q += 0.22) { g.px(rnd(lerp(mx, ex, q)), rnd(lerp(my, ey, q)) + 1, c); }
+        }
+      }
+      if (pass === 3) {
+        g.rect(x - 2, y - 1, 5, 4, 0); g.rect(x - 1, y + 3, 3, 3, 0); g.px(x - 2, y + 3, 0); g.px(x + 2, y + 3, 0);
+      }
+    }
+  }
+
+  function drawTower(g, L, E) {
+    // lifeguard tower on the sand
+    var x = rnd(L.LW * 0.10), y = L.hudY - 6, body = lerp(215, 255, E.d), k = E.d < 0.5 ? 255 : 0, i;
+    if (E.d < 0.5) { g.rect(x - 3, y - 17, 21, 20, 0); }
+    g.rect(x, y - 14, 15, 9, body);
+    g.rect(x - 1, y - 15, 17, 1, k); g.rect(x - 2, y - 5, 19, 1, k);
+    if (!k) { g.rect(x, y - 14, 1, 9, 0); g.rect(x + 14, y - 14, 1, 9, 0); }
+    g.rect(x - 2, y - 16, 19, 1, 0);
+    g.rect(x + 3, y - 11, 4, 3, 0); g.rect(x + 9, y - 11, 3, 6, 0);
+    g.rect(x + 1, y - 4, 1, 6, k); g.rect(x + 13, y - 4, 1, 6, k);
+    g.line(x + 1, y - 4, x + 13, y + 1, k); g.line(x + 13, y - 4, x + 1, y + 1, k);
+    g.line(x + 16, y - 5, x + 26, y + 2, k); g.line(x + 16, y - 4, x + 26, y + 3, 0);
+    g.rect(x + 7, y - 23, 1, 7, k); g.rect(x + 8, y - 23, 5, 3, k); g.px(x + 10, y - 22, 255 - k);
+    for (i = 0; i < 6; i++) { g.px(x - 4 + i * 6, y + 3, lerp(0, 90, E.d)); }
+  }
+
+  function drawHud(g, L, st) {
+    var lo = st.lo, y = L.hudY, s, days = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+    var mons = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+    var h12 = lo.h % 12 === 0 ? 12 : lo.h % 12, w;
+    g.rect(0, y, L.LW, HUD_H, 0);
+    g.rect(0, y + 1, rnd(st.frac * L.LW), 2, 255);
+    text(g, days[lo.dow] + ' ' + mons[lo.mo] + ' ' + lo.d, 3, y + 5, 1, 255);
+    s = st.hourly ? (h12 + ' ' + (lo.h < 12 ? 'AM' : 'PM')) : (h12 + ':' + (lo.mi < 10 ? '0' : '') + lo.mi + ' ' + (lo.h < 12 ? 'AM' : 'PM'));
+    if (st.mode === 'clock') { s = 'DAY ' + st.doy + '/' + st.diy; }
+    w = textW(s, 1);
+    text(g, s, L.LW - 3 - w, y + 5, 1, 255);
+    if (L.LW >= 236) { s = 'LOS ANGELES'; text(g, s, (L.LW - textW(s, 1)) >> 1, y + 5, 1, 255); }
+  }
+
+  var BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+  function drawBase(L, t, st, mi) {
+    var n = L.LW * L.LH, g = new Gfx(L.LW, L.LH, mkArr(n, 255)), E = environ(t, mi), bits = mkArr(n, 0), i, x, y, row;
+    drawSky(g, L, E);
+    g.m = mkArr(n, 0);
+    for (i = 0; i < L.LW * L.seaY; i++) { g.m[i] = 1; }
+    drawMountains(g, L, E);
+    drawHills(g, L, E);
+    drawCity(g, L, E);
+    drawSea(g, L, E);
+    if (E.eve) { drawBarge(g, L, E); }
+    drawBeach(g, L, E);
+    drawPier(g, L, E);
+    drawTower(g, L, E);
+    drawHud(g, L, st);
+    for (y = 0; y < L.LH; y++) {
+      row = y * L.LW;
+      for (x = 0; x < L.LW; x++) {
+        bits[row + x] = g.a[row + x] > (BAYER[(y & 3) * 4 + (x & 3)] + 0.5) * 15.9375 ? 1 : 0;
+      }
+    }
+    return { bits: bits, m: g.m, d: E.d, E: E };
+  }
+
+  // -------------------------------------------------------------- fireworks
+  function spark(o, B, L, x, y, big) {
+    var w = o.w, i, ry;
+    x = rnd(x); y = rnd(y);
+    if (x < 0 || y < 0 || x >= w || y >= L.seaY) { return; }
+    i = y * w + x;
+    if (B.m[i] === 1) { o.a[i] = 1; }
+    if (big) {
+      if (x + 1 < w && B.m[i + 1] === 1) { o.a[i + 1] = 1; }
+      if (B.m[i + w] === 1) { o.a[i + w] = 1; }
+      if (x + 1 < w && B.m[i + w + 1] === 1) { o.a[i + w + 1] = 1; }
+    }
+    if (((x * 7 + y * 13) & 7) < 2) {                     // broken reflection in the water
+      ry = L.seaY + 2 + rnd((L.seaY - y) * 0.42);
+      wet(o, B, x, ry, 255); wet(o, B, x + 1, ry, 255);
+    }
+  }
+  // types: 0 peony, 1 chrysanthemum, 2 ring, 3 willow, 4 crackle
+  var FW_TRAIL = [2, 7, 2, 12, 1], FW_FALL = [5, 5, 4, 9, 5], FW_END = [2.4, 2.8, 2.2, 4.0, 3.0];
+  function burst(o, B, L, bx, by, R, type, N, seed, age) {
+    var i, k, a, z, vx, vy, q, p, end = FW_END[type], keep, r, tilt;
+    if (age < 0 || age > end) { return; }
+    if (age < 0.16) {
+      r = 3 + rnd(age * 30);
+      for (i = -r; i <= r; i++) { for (k = -r; k <= r; k++) { if (i * i + k * k <= r * r) { spark(o, B, L, bx + i, by + k, false); } } }
+    }
+    keep = age < end * 0.5 ? 1 : 1 - (age - end * 0.5) / (end * 0.5);
+    tilt = 0.25 + 0.6 * hashf(seed, 8, 8);
+    for (i = 0; i < N; i++) {
+      if (hashf(seed + i * 31, Math.floor(age * 8), 5) > keep) { continue; }
+      if (type === 4 && age > 0.9 && hashf(seed + i, Math.floor(age * 9), 6) < 0.5) { continue; }
+      a = i * 2.39996 + seed % 7;
+      if (type === 2) { a = i / N * 2 * Math.PI; vx = Math.cos(a); vy = Math.sin(a) * tilt; }
+      else { z = 1 - 2 * (i + 0.5) / N; z = Math.sqrt(1 - z * z); vx = Math.cos(a) * z; vy = Math.sin(a) * z; }
+      for (k = 0; k < FW_TRAIL[type]; k++) {
+        q = age - k * 0.07;
+        if (q <= 0) { break; }
+        p = R * (1 - Math.exp(-q * 2.8));
+        spark(o, B, L, bx + vx * p, by + vy * p + FW_FALL[type] * q * q, k === 0 && age < end * 0.4);
+      }
+    }
+  }
+  function opener(L) {
+    return { x: L.portrait ? rnd(L.LW * 0.24) : rnd(L.cl * 0.5) + 2, y: rnd(L.seaY * (L.portrait ? 0.62 : 0.66)) - 18 };
+  }
+  function fireworks(o, B, L, st) {
+    var P = 700, ms = st.since, j, b, c, f, seed, t, x, y, k, q, R, op = opener(L), rise = 1.1, big = L.LW * 0.17;
+    for (j = Math.max(1, Math.floor((ms - 6500) / P)); j <= ms / P; j++) {
+      f = j * P / FW_SHOW_MS;
+      if (f > 0.996) { break; }
+      c = f < 0.05 || f > 0.9 ? 2 : (hashf(j, 100, 1) < 0.62 ? 1 : 0);
+      for (b = 0; b < c; b++) {
+        seed = hashi(j, b, 101) & 0xffffff;
+        t = (ms - j * P) / 1000 - hashf(seed, 7, 7) * 0.6;
+        if (t < 0) { continue; }
+        x = L.LW * (0.08 + 0.84 * hashf(seed, 1, 1)); y = L.seaY * (0.12 + 0.46 * hashf(seed, 2, 2));
+        if (t < rise) {
+          for (k = 0; k < 6; k++) {
+            q = clamp((t - k * 0.03) / rise, 0, 1); q = 1 - (1 - q) * (1 - q);
+            spark(o, B, L, x + (1 - q) * (hashf(seed, 4, 4) - 0.5) * 30, lerp(L.seaY - 4, y, q), k === 0);
+          }
+          continue;
+        }
+        R = big * (0.55 + 0.75 * hashf(seed, 3, 3));
+        burst(o, B, L, rnd(x), rnd(y), R, hashi(seed, 5, 5) % 5, 44 + hashi(seed, 6, 6) % 24, seed, t - rise);
+      }
+    }
+    // the shell the fuse has been climbing toward, biggest of the night
+    burst(o, B, L, op.x, op.y, L.LW * 0.36, 3, 96, 4242, ms / 1000);
+  }
+  function fuse(o, L, st) {
+    var op = opener(L), p = clamp(1 - st.rem / 60000, 0, 1), n = Math.max(20, L.bargeY - op.y), i, x, y, tt, hd = Math.floor(p * n), age;
+    for (i = 0; i <= hd; i++) {
+      tt = i / n; age = hd - i;
+      x = rnd(lerp(L.bargeX, op.x, tt) + Math.sin(tt * 9) * 2 * (1 - tt)); y = rnd(lerp(L.bargeY - 5, op.y, tt));
+      if (age < 10 ? (age % 3 !== 1) : (i % 4 === 0)) { o.px(x, y, 1); }
+    }
+    o.px(x - 1, y, 1); o.px(x + 1, y, 1); o.px(x, y - 1, 1); o.px(x, y - 2, 1); o.px(x - 1, y + 2, 1); o.px(x + 1, y + 2, 1);
+  }
+
+  // ---------------------------------------------------------------- overlay
+  function pickBig(L, str, extra) {
+    var s = Math.min(Math.floor(L.cdw / (bigW(str, 1) + 2)), Math.floor((L.cdBot - L.cdTop - extra) / 10));
+    return clamp(s, 2, 6);
+  }
+  function centred(o, str, cx, y, s, fill, edge, big) {
+    var w = big ? bigW(str, s) : textW(str, s);
+    outlined(o, str, cx - (w >> 1), y, s, fill, edge, big);
+  }
+  var DAYS = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
+  var MONTHS = ['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
+  function overlay(o, B, L, st, opts) {
+    var dark = B.d < 0.55, fill = dark ? 1 : 0, edge = dark ? 0 : 1, y = L.cdTop, s, big, label, sub = '', D, h, m;
+    var ls = L.LW >= 230 || L.cdw >= 130 ? 2 : 1;
+    if (!L.portrait && L.cdw < 150) { ls = 1; }
+    if (st.mode === 'party') {
+      big = '' + st.year;
+      s = pickBig(L, big, 46);
+      label = 'HAPPY NEW YEAR';
+      if (textW(label, ls) > L.cdw) { ls = 1; }
+      centred(o, label, L.cdx, y, ls, fill, edge, false);
+      y += 7 * ls + 6;
+      centred(o, big, L.cdx, y, s, fill, edge, true);
+      y += 10 * s + 7;
+      centred(o, 'LOS ANGELES', L.cdx, y, 1, fill, edge, false);
+      return;
+    }
+    if (st.mode === 'clock') {
+      h = st.lo.h; m = st.lo.mi;
+      big = (h % 12 || 12) + ':' + (m < 10 ? '0' : '') + m;
+      label = DAYS[st.lo.dow] + (h < 5 || h >= 21 ? ' NIGHT' : (h < 12 ? ' MORNING' : (h < 17 ? ' AFTERNOON' : ' EVENING')));
+      s = pickBig(L, '00:00', 34);
+      centred(o, label, L.cdx, y, 1, fill, edge, false);
+      y += 13;
+      centred(o, big, L.cdx, y, s, fill, edge, true);
+      y += 10 * s + 7;
+      label = MONTHS[st.lo.mo] + ' ' + st.lo.d;
+      if (textW(label, ls) > L.cdw) { ls = 1; }
+      centred(o, label, L.cdx, y, ls, fill, edge, false);
+      return;
+    }
+    if (st.hourly && st.rem > 3600000) {
+      D = Math.floor(st.H / 24); h = st.H % 24;
+      if (D >= 1) { big = '' + D; label = D === 1 ? 'DAY' : 'DAYS'; sub = h + (h === 1 ? ' HOUR' : ' HOURS'); }
+      else { big = '' + st.H; label = st.H === 1 ? 'HOUR' : 'HOURS'; }
+    } else if (st.rem <= 60000 && optSecs(opts) && !st.hourly) {
+      big = '' + st.S; label = st.S === 1 ? 'SECOND' : 'SECONDS';
+    } else if (st.M <= 60) {
+      big = '' + st.M; label = st.M === 1 ? 'MINUTE' : 'MINUTES';
+    } else if (st.M < 1440) {
+      h = Math.floor(st.M / 60); m = st.M % 60;
+      big = h + ':' + (m < 10 ? '0' : '') + m; label = 'HOURS  MINUTES';
+    } else {
+      D = Math.floor(st.M / 1440); h = Math.floor((st.M % 1440) / 60); m = st.M % 60;
+      big = '' + D; label = D === 1 ? 'DAY' : 'DAYS';
+      sub = h + ' HR ' + (m < 10 ? '0' : '') + m + ' MIN';
+    }
+    if (st.rem <= 60000 && optSecs(opts) && !st.hourly) { fuse(o, L, st); }
+    s = pickBig(L, big, sub ? 50 : 34);
+    centred(o, 'NEW YEAR ' + st.year + ' IN', L.cdx, y, 1, fill, edge, false);
+    y += 7 + 6;
+    centred(o, big, L.cdx, y, s, fill, edge, true);
+    y += 10 * s + 6;
+    if (textW(label, ls) > L.cdw) { ls = 1; }
+    centred(o, label, L.cdx, y, ls, fill, edge, false);
+    y += 7 * ls + 5;
+    if (sub) {
+      if (textW(sub, ls) > L.cdw) { ls = 1; }
+      centred(o, sub, L.cdx, y, ls, fill, edge, false);
+    }
+  }
+
+  // ----------------------------------------------------------------- render
+  var cache = null;
+  function render(LW, LH, t, opts) {
+    var st = state(t, opts), L = layout(LW, LH), mi, key, out, i, n = LW * LH, o, a = t / 1000, E;
+    st.hourly = false;
+    mi = st.hourly ? Math.floor(t / 3600000) * 60 : Math.floor(t / 60000);
+    key = LW + 'x' + LH + '@' + mi + st.mode;
+    if (!cache || cache.key !== key) { cache = drawBase(L, mi * 60000 + (st.hourly ? 0 : 0), st, mi); cache.key = key; }
+    out = mkArr(n, 0);
+    for (i = 0; i < n; i++) { out[i] = cache.bits[i]; }
+    o = new Gfx(LW, LH, out); o.lim = 1;
+    E = cache.E;
+    liveStars(o, cache, L, a);
+    o.only = cache.m; drawClouds(o, L, E, a); o.only = null;
+    ferris(o, L, E, (a / 40) % 1);
+    liveSea(o, cache, L, a);
+    liveSurf(o, cache, L, a);
+    if (st.mode === 'party') { fireworks(o, cache, L, st); }   // after the sea, so reflections show
+    overlay(o, cache, L, st, opts);
+    o.h = L.hudY;                                              // keep the palms off the status strip
+    palm(o, L, E, L.LW - 30, L.seaY - 66, -9, 13, 1, a);
+    palm(o, L, E, L.LW - 12, L.seaY - 42, 5, 12, 2, a);
+    if (!L.portrait) { palm(o, L, E, L.LW - 52, L.seaY - 30, -6, 11, 3, a); }
+    o.h = LH;
+    if (opts.note) { o.rect(L.LW / 2 - 40, L.hudY + 4, 80, 9, 0); text(o, opts.note, (L.LW - textW(opts.note, 1)) >> 1, L.hudY + 5, 1, 1); }
+    return out;
+  }
+
+  return {
+    VERSION: VERSION, render: render, layoutFor: layoutFor, nextDelay: nextDelay,
+    state: state, sun: sun, local: local, newYearUtc: newYearUtc, parseTime: parseTime, FW_SHOW_MS: FW_SHOW_MS
+  };
+})();
+if (typeof module !== 'undefined' && module.exports) { module.exports = KFace; }
+
+</script>
+<script>
+/*
+ * Page runtime, plain ES5 for old Kindle browsers.
+ * Address options (all optional), e.g. /?ms=250&flash=30
+ *   ms=250     milliseconds between frames; 0 = still picture, redrawn each minute
+ *   fw=100     milliseconds between fireworks frames
+ *   mode=      count or clock (default: countdown in December, clock the rest of the year)
+ *   flash=20   minutes between full black/white screen clears (0 = never)
+ *   debug=1    show how long each frame takes to draw, in the bottom strip
+ *   skew=-20   seconds to add to the device clock if it runs fast or slow
+ *   k=4        force the pixel scale
+ *   t=2026-12-31T23:59:30   pretend it is this Los Angeles time (for a preview)
+ *   rate=1     speed of the pretend clock
+ * A tap on the picture clears and redraws the whole screen.
+ */
+(function () {
+  'use strict';
+  var q = {}, i, kv, parts = String(window.location.search || '').replace(/^\?/, '').split('&');
+  for (i = 0; i < parts.length; i++) {
+    kv = parts[i].split('=');
+    if (kv[0]) { try { q[decodeURIComponent(kv[0])] = decodeURIComponent(String(kv[1] || '').replace(/\+/g, ' ')); } catch (e0) {} }
+  }
+  // Where the address cannot carry ?options: #clock, #count, #still (redraw once a minute), #midnight (preview)
+  var tag = String(window.location.hash || '').slice(1);
+  if (tag === 'clock' || tag === 'count') { q.mode = tag; }
+  if (tag === 'still') { q.ms = '0'; }
+  if (tag === 'midnight') { q.t = (KFace.local(new Date().getTime()).y) + '-12-31T23:59:30'; }
+  function num(v, dflt) { v = parseInt(v, 10); return v >= 0 ? v : dflt; }
+  var opts = { secs: true, ms: num(q.ms, 250), fwMs: Math.max(50, num(q.fw, 100)), mode: q.mode || '', note: '' };
+  if (opts.ms > 0 && opts.ms < 50) { opts.ms = 50; }
+  var flashMin = num(q.flash, 20);
+  var rate = q.rate ? parseFloat(q.rate) : 1;
+  if (!(rate > 0)) { rate = 1; }
+  var skew = q.skew ? parseFloat(q.skew) * 1000 : 0;
+  if (!(skew === skew)) { skew = 0; }
+  var t0 = q.t ? KFace.parseTime(q.t) : NaN, started = new Date().getTime();
+  function now() {
+    var n = new Date().getTime();
+    return (t0 === t0) ? t0 + (n - started) * rate : n + skew;
+  }
+
+  var cv = document.getElementById('c'), fb = document.getElementById('fb');
+  var ctx = null, prev = null, lay = null, W = 0, H = 0, timer = null, spent = 0, lastFlash = -1, flashing = false, rz = null;
+  try { ctx = cv.getContext ? cv.getContext('2d') : null; } catch (e1) { ctx = null; }
+
+  function size() {
+    var dpr = window.devicePixelRatio || 1;
+    var cw = window.innerWidth || document.documentElement.clientWidth || 600;
+    var ch = window.innerHeight || document.documentElement.clientHeight || 800;
+    if (!(dpr >= 1)) { dpr = 1; }
+    W = Math.max(64, Math.round(cw * dpr)); H = Math.max(64, Math.round(ch * dpr));
+    cv.width = W; cv.height = H;
+    cv.style.width = cw + 'px'; cv.style.height = ch + 'px';
+    lay = KFace.layoutFor(W, H, q.k);
+    prev = null;
+  }
+
+  // Paint only what changed since the last frame, as horizontal runs.
+  function blit(bits, full) {
+    var LW = lay.LW, LH = lay.LH, k = lay.k, p = prev, v, x, y, r, x0, n = 0;
+    if (full || !p || p.length !== bits.length) {
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+      p = null;
+    }
+    for (v = 0; v < 2; v++) {
+      if (!p && v === 1) { break; }
+      ctx.fillStyle = v ? '#fff' : '#000';
+      for (y = 0; y < LH; y++) {
+        r = y * LW; x = 0;
+        while (x < LW) {
+          if (bits[r + x] !== v || (p && p[r + x] === v)) { x++; continue; }
+          x0 = x;
+          while (x < LW && bits[r + x] === v && !(p && p[r + x] === v)) { x++; }
+          ctx.fillRect(x0 * k, y * k, (x - x0) * k, k);
+          n++;
+        }
+      }
+    }
+    prev = bits;
+    return n;
+  }
+
+  function words(st) {
+    var d, h, m;
+    if (st.mode === 'party') { return 'Happy New Year ' + st.year; }
+    if (st.mode === 'clock') { return (st.lo.h % 12 || 12) + ':' + (st.lo.mi < 10 ? '0' : '') + st.lo.mi; }
+    d = Math.floor(st.M / 1440); h = Math.floor((st.M % 1440) / 60); m = st.M % 60;
+    return (d ? d + (d === 1 ? ' day ' : ' days ') : '') + h + ' hr ' + m + ' min to New Year ' + st.year;
+  }
+  function fallback(msg) {
+    cv.style.display = 'none';
+    fb.style.display = 'block';
+    fb.innerHTML = words(KFace.state(now(), opts)) + '<small>' + msg + '</small>';
+  }
+
+  function paint(full) {
+    if (!ctx) { fallback('This browser cannot draw the picture, so here is the countdown in words.'); return; }
+    var s0 = new Date().getTime();
+    try {
+      blit(KFace.render(lay.LW, lay.LH, now(), opts), full);
+      spent = new Date().getTime() - s0;
+      if (q.debug) { opts.note = spent + '/' + KFace.nextDelay(now(), opts); }
+    }
+    catch (e) { ctx = null; fallback('The picture failed to draw (' + (e && e.message ? e.message : e) + ').'); }
+  }
+  function schedule() {
+    var d = KFace.nextDelay(now(), opts) - spent;
+    if (d < 40) { d = 40; }                // always leave the browser time to answer a tap
+    if (d > 300000) { d = 300000; }
+    if (timer) { clearTimeout(timer); }
+    timer = setTimeout(tick, d);
+  }
+  // A full black, then white, screen before redrawing lifts e-ink ghosting.
+  function flash() {
+    if (!ctx || flashing) { return; }
+    flashing = true;
+    if (timer) { clearTimeout(timer); timer = null; }
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    setTimeout(function () {
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+      setTimeout(function () { flashing = false; prev = null; paint(true); schedule(); }, 400);
+    }, 400);
+  }
+  function tick() {
+    timer = null;
+    var t = now(), st = KFace.state(t, opts), mi = Math.floor(t / 60000);
+    var busy = (st.mode === 'count' && st.rem <= 120000) || (st.mode === 'party' && st.show);
+    if (lastFlash < 0) { lastFlash = mi; }
+    if (ctx && flashMin > 0 && !busy && mi !== lastFlash && mi % flashMin === 0) { lastFlash = mi; flash(); return; }
+    paint(false);
+    schedule();
+  }
+
+  if (ctx) { size(); }
+  window.onhashchange = function () { window.location.reload(); };
+  cv.onclick = function () { flash(); };
+  window.onresize = function () {
+    if (!ctx) { return; }
+    if (rz) { clearTimeout(rz); }
+    rz = setTimeout(function () { rz = null; size(); paint(true); schedule(); }, 300);
+  };
+  // Ask the browser to keep the screen on where it knows how (most Kindles do not).
+  function awake() {
+    try {
+      if (navigator.wakeLock && navigator.wakeLock.request) {
+        var p = navigator.wakeLock.request('screen');
+        if (p && p['catch']) { p['catch'](function () {}); }
+      }
+    } catch (e2) {}
+  }
+  awake();
+  if (document.addEventListener) {
+    document.addEventListener('visibilitychange', function () { if (document.hidden) { if (timer) { clearTimeout(timer); timer = null; } return; } awake(); if (ctx && !flashing) { paint(true); schedule(); } }, false);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>
